@@ -74,9 +74,9 @@ class VisualGroundingAlgorithm:
 
         self.history_outputs: List[str] = []
 
-    def find_alignment_over_model(self, queries: str):
+    def find_alignment_over_model(self, queries: str) -> Optional[Tensor]:
         clip_text_tokens = self.encoder.encode_text(queries).cpu()
-        points, features, weights, _ = self.semantic_memory.get_pointcloud()
+        points, features, _, _ = self.semantic_memory.get_pointcloud()
         if points is None:
             return None
         features = F.normalize(features, p=2, dim=-1).cpu()
@@ -84,8 +84,8 @@ class VisualGroundingAlgorithm:
 
         return point_alignments
 
-    def find_alignment_for_text(self, text: str):
-        points, features, _, _ = self.semantic_memory.get_pointcloud()
+    def find_alignment_for_text(self, text: str) -> Optional[Tensor]:
+        points, _, _, _ = self.semantic_memory.get_pointcloud()
         alignments = self.find_alignment_over_model(text).cpu()
         return points[alignments.argmax(dim=-1)].detach().cpu()
 
@@ -433,7 +433,7 @@ class VisualGroundingAlgorithm:
             return target_point, debug_text, image_id, point
 
     def localize_with_feature_similarity(
-        self, text, debug=True, return_debug=False
+        self, text, debug=True, return_debug=False, similarity_threshold=0.14
     ):
         points, _, _, _ = self.semantic_memory.get_pointcloud()
         alignments = self.find_alignment_over_model(text).cpu()
@@ -462,7 +462,7 @@ class VisualGroundingAlgorithm:
             target_point = res
             debug_text += "#### - Object is detected in observations . **😃** Directly navigate to it.\n"
         else:
-            cosine_similarity_check = alignments.max().item() > 0.21
+            cosine_similarity_check = alignments.max().item() > similarity_threshold
             if cosine_similarity_check:
                 target_point = point
 
