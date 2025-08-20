@@ -7,6 +7,7 @@
 # Some code may be adapted from other open-source works with their respective licenses. Original
 # license information maybe found below, if so.
 
+from collections import namedtuple
 import logging
 import os
 import re
@@ -26,6 +27,16 @@ from stretch.utils.image import Camera, camera_xyz_to_global_xyz
 from stretch.utils.voxel import VoxelizedPointcloud
 
 logger = logging.getLogger(__name__)
+
+Frame = namedtuple(
+    "Frame",
+    [
+        "camera_pose",
+        "camera_K",
+        "rgb",
+        "depth",
+    ],
+)
 
 
 class VisualGroundingAlgorithm:
@@ -70,7 +81,7 @@ class VisualGroundingAlgorithm:
         # Attributes for EQA, If you are not running EQA module, this will stay the same.
         self._question: Optional[str] = None
         self.relevant_objects: Optional[list] = None
-        self.observations: Optional[list] = None
+        self.observations: Optional[list] = []
 
         self.history_outputs: List[str] = []
 
@@ -146,6 +157,15 @@ class VisualGroundingAlgorithm:
         np.save(self.log + "/depth" + str(self.obs_count) + ".npy", depth)
         np.save(self.log + "/intrinsics" + str(self.obs_count) + ".npy", intrinsics)
         np.save(self.log + "/pose" + str(self.obs_count) + ".npy", pose)
+
+        self.observations.append(
+            Frame(
+                pose,
+                intrinsics,
+                rgb,
+                depth,
+            )
+        )
 
         # Process data: reshaping images, computing xyz coordinate, depth filtering
         rgb, depth = torch.Tensor(rgb), torch.Tensor(depth)
@@ -419,7 +439,7 @@ class VisualGroundingAlgorithm:
             depth = self.observations[image_id - 1].depth
             K = self.observations[image_id - 1].camera_K
 
-            res = self.detection_model.compute_obj_coord(text, rgb, depth, K, pose)
+            res = self.detection_model.compute_obj_coord(text, torch.from_numpy(rgb), torch.from_numpy(depth), K, pose)
             if res is not None:
                 target_point = res
             else:
@@ -433,7 +453,7 @@ class VisualGroundingAlgorithm:
             return target_point, debug_text, image_id, point
 
     def localize_with_feature_similarity(
-        self, text, debug=True, return_debug=False, similarity_threshold=0.14
+        self, text, debug=True, return_debug=False, similarity_threshold=0.135
     ):
         points, _, _, _ = self.semantic_memory.get_pointcloud()
         alignments = self.find_alignment_over_model(text).cpu()
@@ -451,12 +471,12 @@ class VisualGroundingAlgorithm:
             depth = self.observations[obs_id - 1].depth
             K = self.observations[obs_id - 1].camera_K
 
-            rgb = cv2.cvtColor(rgb.numpy(), cv2.COLOR_RGB2BGR)
+            rgb = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
             cv2.imwrite(
                 self.log + "/rgb" + text + "_" + str(obs_id.item() - 1) + ".png", rgb
             )
 
-            res = self.detection_model.compute_obj_coord(text, rgb, depth, K, pose)
+            res = self.detection_model.compute_obj_coord(text, torch.from_numpy(rgb), torch.from_numpy(depth), K, pose)
 
         if res is not None:
             target_point = res
