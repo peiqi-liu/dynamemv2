@@ -61,13 +61,14 @@ setuptools.setup(
         # For Yolo
         "ultralytics==8.3.161",
         # Hardware dependencies
-        "hello-robot-stretch-urdf",
         "pyrealsense2",
         "urchin",
         # Visualization
         "rerun-sdk==0.18.0",
         # For siglip encoder
         "sentencepiece",
+        # For Dinov3
+        "torchao",
         # For git tools
         "gitpython",
         # Configuration tools and neural networks
@@ -75,8 +76,9 @@ setuptools.setup(
         "timm>1.0.0",
         "huggingface_hub[cli]>=0.24.7",
         # For mobile clip
+        # pip install git+https://github.com/tulip-berkeley/open_clip
         "open-clip-torch>=2.32.0",
-        "transformers>=4.50.0",
+        "transformers>=4.56.0",
         "retry",
         "qwen_vl_utils",
         "bitsandbytes",
@@ -89,13 +91,6 @@ setuptools.setup(
         "webp>=0.3.0",
         # UI tools
         "termcolor",
-        # Audio
-        "librosa",  # audio analysis (e.g., spectral similarity)
-        "PyAudio>=0.2.14",  # the version specification is necessary because apt has 0.2.12 which is incompatible with recent numpy
-        "openai-whisper",
-        "overrides",  # better inheritance of docstrings
-        "pydub",  # playback audio
-        "simpleaudio",  # playback audio
         # "wave",
         # These are not supported > python 3.11
         "scikit-fmm",

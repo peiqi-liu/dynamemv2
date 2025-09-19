@@ -1085,7 +1085,7 @@ class GraspObjectOperation(ManagedOperation):
         joint_state = self.robot.get_joint_positions()
 
         model = self.robot.get_robot_model()
-        ee_pos, ee_rot = model.manip_fk(joint_state)
+        ee_pos, ee_rot = model.manip_fk(joint_state, node = self.node_for_grasp_pose)
 
         # End effector should be at most 45 degrees inclined
         rotation = R.from_quat(ee_rot)

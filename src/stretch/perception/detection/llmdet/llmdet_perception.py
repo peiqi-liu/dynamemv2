@@ -22,7 +22,7 @@ from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 from stretch.utils.image import Camera, camera_xyz_to_global_xyz
 
 
-class LMMDetPerception:
+class LLMDetPerception:
     def __init__(
         self,
         version="large",

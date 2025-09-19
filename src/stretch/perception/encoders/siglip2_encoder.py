@@ -169,21 +169,42 @@ class MaskSiglip2Encoder(Siglip2Encoder):
 
         return v
 
-    def extract_mask_siglip_features(self, x, image_shape):
+    def extract_mask_siglip_features(self, x, image_shape, verbose=False):
         with torch.no_grad():
             output = self.model.vision_model(
                 x["pixel_values"], output_hidden_states=True
             )
         feat = output.last_hidden_state
+
+        if verbose:
+            batch_size = feat.shape[0]
+            probe = self.model.vision_model.head.probe.repeat(batch_size, 1, 1)
+
+            attn = self.model.vision_model.head.attention(probe, feat, feat, attn_mask=None)[1]
+            from matplotlib import pyplot as plt
+            attn =attn.squeeze().reshape(32, 32).cpu()
+            # mean = attn.mean()
+            # std = attn.std()
+            # threshold = 2.5
+            # mask = (attn - mean).abs() > threshold * std
+
+            # # Extract anomalies
+            # attn[mask] = mean + std * threshold
+            plt.imshow(attn.detach().cpu())
+            plt.savefig("attn.png")
+            plt.close()
+
         feat = self.forward_one_block_(self.model.vision_model.head.attention, feat)
+        residual = feat
         feat = self.model.vision_model.head.layernorm(feat)
-        feat = feat + self.model.vision_model.head.mlp(feat)
+        feat = residual + self.model.vision_model.head.mlp(feat)
         feat = feat.detach().cpu()
         with torch.no_grad():
             N, L, H, W = self.model.vision_model.embeddings.patch_embedding(
                 x["pixel_values"]
             ).shape
         feat = feat.reshape(N, H, W, L).permute(0, 3, 1, 2)
+        feat = F.normalize(feat, dim=1)
         feat = F.interpolate(feat, image_shape, mode="bilinear", align_corners=True)
         feat = F.normalize(feat, dim=1)
         return feat.permute(0, 2, 3, 1)

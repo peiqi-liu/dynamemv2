@@ -476,7 +476,7 @@ class VisualGroundingAlgorithm:
                 self.log + "/rgb" + text + "_" + str(obs_id.item() - 1) + ".png", rgb
             )
 
-            res = self.detection_model.compute_obj_coord(text, torch.from_numpy(rgb), torch.from_numpy(depth), K, pose)
+            res = self.detection_model.compute_obj_coord(text, torch.from_numpy(rgb)[:, :, [2, 1, 0]], torch.from_numpy(depth), K, pose)
 
         if res is not None:
             target_point = res
