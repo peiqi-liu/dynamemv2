@@ -22,6 +22,9 @@ from scipy.ndimage import median_filter
 from torch import Tensor
 
 from stretch.llms import OpenaiClient
+from stretch.llms.qwen_client import Qwen25VLClient
+from stretch.llms.internvl_client import InternVLClient
+from stretch.llms.gemini_client import GeminiClient
 from stretch.llms.prompts import DYNAMEM_VISUAL_GROUNDING_PROMPT
 from stretch.utils.image import Camera, camera_xyz_to_global_xyz
 from stretch.utils.voxel import VoxelizedPointcloud
@@ -75,8 +78,17 @@ class VisualGroundingAlgorithm:
         if self.mllm:
             # Used to do visual grounding task
             self.gpt_client = OpenaiClient(
-                DYNAMEM_VISUAL_GROUNDING_PROMPT, model="gpt-4o-2024-05-13"
+                DYNAMEM_VISUAL_GROUNDING_PROMPT, model="gpt-5-chat-latest"
             )
+            # self.gpt_client = Qwen25VLClient(
+            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model_size="7B"
+            # )
+            # self.gpt_client = InternVLClient(
+            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model_size="4B", quantization="int8"
+            # )
+            # self.gpt_client = GeminiClient(
+            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model="gemini-2.5-pro"
+            # )
 
         # Attributes for EQA, If you are not running EQA module, this will stay the same.
         self._question: Optional[str] = None
@@ -206,6 +218,7 @@ class VisualGroundingAlgorithm:
         )
 
         with torch.no_grad():
+            # Image.fromarray(rgb.permute(1, 2, 0).numpy()).save("test.jpg")
             rgb, features = self.encoder.run_mask_siglip(
                 rgb, self.image_shape
             )  # type:ignore
@@ -260,7 +273,18 @@ class VisualGroundingAlgorithm:
 
     def localize_text(self, text, debug=True, return_debug=False):
         if self.mllm:
-            return self.localize_with_mllm(text, debug=debug, return_debug=return_debug)
+            try:
+                return self.localize_with_mllm(text, debug=debug, return_debug=return_debug)
+            except Exception as e:
+                print(f"Error: {e}")
+                import time
+                time.sleep(15)
+                if not debug:
+                    return None
+                elif not return_debug:
+                    return None, "Error: " + str(e)
+                else:
+                    return None, "Error: " + str(e), None, None
         else:
             return self.localize_with_feature_similarity(
                 text, debug=debug, return_debug=return_debug
@@ -355,14 +379,22 @@ class VisualGroundingAlgorithm:
         user_messages = []
         for obs_id in image_ids:
             obs_id = int(obs_id) - 1
-            rgb = np.copy(self.observations[obs_id].rgb.numpy())
+            rgb = self.observations[obs_id].rgb
+            if isinstance(rgb, torch.Tensor):
+                rgb = rgb.numpy()
+            rgb = np.copy(rgb)
+            # rgb = np.copy(self.observations[obs_id].rgb.numpy())
             depth = self.observations[obs_id].depth
             rgb[depth > 2.5] = [0, 0, 0]
             image = Image.fromarray(rgb.astype(np.uint8), mode="RGB")
             user_messages.append(image)
         user_messages.append("The object you need to find is " + text)
 
+        import time
+        start_time = time.time()
         response = self.gpt_client(user_messages)
+        end_time = time.time()
+        print(f"Time taken: {end_time - start_time} seconds")
         return self.parse_localization_response(response)
 
     def parse_localization_response(self, response: str):
@@ -467,6 +499,9 @@ class VisualGroundingAlgorithm:
             res = None
         else:
             rgb = self.observations[obs_id - 1].rgb
+            # print(torch.from_numpy(rgb).to(torch.uint8).cpu().numpy().shape)
+
+            # Image.fromarray(torch.from_numpy(rgb).to(torch.uint8).cpu().numpy()).save("test1.jpg")
             pose = self.observations[obs_id - 1].camera_pose
             depth = self.observations[obs_id - 1].depth
             K = self.observations[obs_id - 1].camera_K
@@ -476,7 +511,11 @@ class VisualGroundingAlgorithm:
                 self.log + "/rgb" + text + "_" + str(obs_id.item() - 1) + ".png", rgb
             )
 
+            import time
+            start_time = time.time()
             res = self.detection_model.compute_obj_coord(text, torch.from_numpy(rgb)[:, :, [2, 1, 0]], torch.from_numpy(depth), K, pose)
+            end_time = time.time()
+            print(f"Time taken: {end_time - start_time} seconds")
 
         if res is not None:
             target_point = res

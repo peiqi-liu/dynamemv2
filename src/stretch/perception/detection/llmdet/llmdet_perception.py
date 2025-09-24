@@ -17,6 +17,7 @@ from typing import List, Optional, Union
 import numpy as np
 import torch
 from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+from PIL import Image
 
 
 from stretch.utils.image import Camera, camera_xyz_to_global_xyz
@@ -29,10 +30,10 @@ class LLMDetPerception:
         device: Optional[str] = None,
         confidence_threshold: Optional[float] = 0.65,
     ):
-        """Load trained OWL model for inference.
+        """Load trained LLMDet model for inference.
 
         Arguments:
-            version: owlv2 version, currently supporting google/owlv2-large-patch14-ensemble and google/owlv2-base-patch16-ensemble
+            version: llmdet version, currently supporting iSEE-Laboratory/llmdet_large and iSEE-Laboratory/llmdet_base and iSEE-Laboratory/llmdet_tiny
             device: which device you want to run the model,
         """
         self.confidence_threshold = confidence_threshold
@@ -56,15 +57,23 @@ class LLMDetPerception:
         text: Union[str, List[str]],
         confidence_threshold: Optional[float] = None,
     ):
-        if not isinstance(rgb, torch.Tensor):
-            rgb = torch.Tensor(rgb).to(torch.uint8)
+        # if not isinstance(rgb, torch.Tensor):
+        #     rgb = torch.Tensor(rgb).to(torch.uint8)
         if isinstance(text, str):
             text = ["a " + text]
         else:
             text = ["a " + t for t in text]
-        rgb = rgb.squeeze()
-        if rgb.shape[0] != 3:
-            rgb = rgb.permute(2, 0, 1)
+        # if isinstance(rgb, torch.Tensor):
+        #     rgb = rgb.squeeze()
+        #     if rgb.shape[0] != 3:
+        #         rgb = rgb.permute(2, 0, 1)
+        if isinstance(rgb, torch.Tensor):
+            rgb = Image.fromarray(rgb.numpy())
+        elif isinstance(rgb, np.ndarray):
+            rgb = Image.fromarray(rgb)
+
+        rgb.save("test.png")
+        
         inputs = self.processor(text=[text], images=rgb, return_tensors="pt")
         for input in inputs:
             inputs[input] = inputs[input].to(self.device)
@@ -72,17 +81,17 @@ class LLMDetPerception:
         with torch.no_grad():
             outputs = self.model(**inputs)
 
-        target_sizes = torch.Tensor([rgb.size()[-2:]]).to(self.device)
+        # target_sizes = torch.Tensor([rgb.size()[-2:]]).to(self.device)
         if confidence_threshold is None:
             confidence_threshold = self.confidence_threshold
         results = self.processor.image_processor.post_process_object_detection(
-            outputs, threshold=confidence_threshold, target_sizes=target_sizes
+            outputs, threshold=confidence_threshold, target_sizes=[(rgb.height, rgb.width)]
         )[0]
         return results
 
     def detect_object(
         self,
-        rgb: Union[np.ndarray, torch.Tensor],
+        rgb: Union[np.ndarray, torch.Tensor, Image.Image],
         text: Union[str, List[str]],
         confidence_threshold: Optional[float] = None,
     ):
@@ -97,7 +106,7 @@ class LLMDetPerception:
     def compute_obj_coord(
         self,
         text: str,
-        rgb: torch.Tensor,
+        rgb: Union[np.ndarray, torch.Tensor, Image.Image],
         depth: torch.Tensor,
         camera_K: torch.Tensor,
         camera_pose: torch.Tensor,
@@ -130,3 +139,14 @@ class LLMDetPerception:
                     xyz[tl_y:br_y, tl_x:br_x].reshape(-1, 3), dim=0
                 ).values
         return None
+
+
+if __name__ == "__main__":
+    d = LLMDetPerception()
+    import cv2
+    from PIL import Image
+    import numpy as np
+
+    image = Image.open("brown tape.png")
+    text_labels = ["a brown tape"]
+    print(d.predict(image, text_labels))

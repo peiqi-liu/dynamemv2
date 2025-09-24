@@ -42,6 +42,7 @@ setuptools.setup(
         "numba",
         "opencv-python",
         "scipy",
+        "lmdeploy",
         "matplotlib",
         "trimesh>=3.10.0",
         "yacs",
@@ -76,8 +77,9 @@ setuptools.setup(
         "timm>1.0.0",
         "huggingface_hub[cli]>=0.24.7",
         # For mobile clip
-        # pip install git+https://github.com/tulip-berkeley/open_clip
-        "open-clip-torch>=2.32.0",
+        "git+https://github.com/huggingface/pytorch-image-models",
+        "git+https://github.com/apple/mobileclip",
+        "open-clip-torch>=3.2.0",
         "transformers>=4.56.0",
         "retry",
         "qwen_vl_utils",

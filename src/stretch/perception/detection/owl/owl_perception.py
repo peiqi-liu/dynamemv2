@@ -135,3 +135,27 @@ class OwlPerception:
                     xyz[tl_y:br_y, tl_x:br_x].reshape(-1, 3), dim=0
                 ).values
         return None
+
+if __name__ == "__main__":
+    d = OwlPerception()
+    import cv2
+    from PIL import Image
+    import numpy as np
+
+    image = Image.open("test.jpg")
+    text_labels = [["a photo of a cat", "a photo of a dog"]]
+    inputs = d.processor(text=text_labels, images=image, return_tensors="pt")
+    for input in inputs:
+        inputs[input] = inputs[input].to(d.device)
+
+    with torch.no_grad():   # noqa: F841
+        outputs = d.model(**inputs)
+
+    target_sizes = torch.tensor([(image.height, image.width)])
+    results = d.processor.image_processor.post_process_object_detection(outputs, threshold=0.2, target_sizes=target_sizes)[0]
+    print(results)
+
+    image = np.array(cv2.imread("test.jpg"))[:, :, [2, 1, 0]]
+    Image.fromarray(image).save("test_rgb.jpg")
+    text_labels = ["cat", "dog"]
+    print(d.predict(image, text_labels))
