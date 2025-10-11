@@ -11,23 +11,20 @@ from collections import namedtuple
 import logging
 import os
 import re
-from typing import List, Optional, Union
+from typing import List, Optional, Union, Tuple
 
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, maximum_filter
 from torch import Tensor
 
 from stretch.llms import OpenaiClient
-from stretch.llms.qwen_client import Qwen25VLClient
-from stretch.llms.internvl_client import InternVLClient
-from stretch.llms.gemini_client import GeminiClient
 from stretch.llms.prompts import DYNAMEM_VISUAL_GROUNDING_PROMPT
 from stretch.utils.image import Camera, camera_xyz_to_global_xyz
-from stretch.utils.voxel import VoxelizedPointcloud
+from stretch.utils.voxel import VoxelizedPointcloud, scatter3d
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +37,8 @@ Frame = namedtuple(
         "depth",
     ],
 )
+
+DEFAULT_SEMANTIC_MEMORY_SIZE = [60, 60]
 
 
 class VisualGroundingAlgorithm:
@@ -55,6 +54,8 @@ class VisualGroundingAlgorithm:
         log="test",
         mllm=False,
         device: Optional[str] = None,
+        obs_min_height: float = 0.1,
+        obs_max_height: float = 1.8,
     ):
         if device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -63,6 +64,9 @@ class VisualGroundingAlgorithm:
 
         self.max_depth = max_depth
         self.min_depth = min_depth
+
+        self.obs_min_height = obs_min_height
+        self.obs_max_height = obs_max_height
 
         self.point_update_threshold = point_update_threshold
         self._history_soft: Optional[Tensor] = None
@@ -80,22 +84,13 @@ class VisualGroundingAlgorithm:
             self.gpt_client = OpenaiClient(
                 DYNAMEM_VISUAL_GROUNDING_PROMPT, model="gpt-5-chat-latest"
             )
-            # self.gpt_client = Qwen25VLClient(
-            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model_size="7B"
-            # )
-            # self.gpt_client = InternVLClient(
-            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model_size="4B", quantization="int8"
-            # )
-            # self.gpt_client = GeminiClient(
-            #     DYNAMEM_VISUAL_GROUNDING_PROMPT, model="gemini-2.5-pro"
-            # )
-
-        # Attributes for EQA, If you are not running EQA module, this will stay the same.
-        self._question: Optional[str] = None
-        self.relevant_objects: Optional[list] = None
         self.observations: Optional[list] = []
-
-        self.history_outputs: List[str] = []
+        self._map3d = None
+        self._3d_last_updated = -1
+        self._history_soft = None
+        self.semantic_memory_size = DEFAULT_SEMANTIC_MEMORY_SIZE
+        self.semantic_memory_resolution = semantic_memory_resolution
+        self.semantic_memory_origin = Tensor(self.semantic_memory_size + [0]) // 2
 
     def find_alignment_over_model(self, queries: str) -> Optional[Tensor]:
         clip_text_tokens = self.encoder.encode_text(queries).cpu()
@@ -146,6 +141,107 @@ class VisualGroundingAlgorithm:
             torch.max(alignments[distances < distance_threshold])
             >= similarity_threshold
         )
+
+    def get_3d_map(
+        self, debug: bool = False, return_history_id: bool = False, kernel: int = 7
+    ) -> Tuple[Tensor, ...]:
+        """
+        Get 2d map with explored area and frontiers.
+        return_history_id: if True, return when each voxel was recently updated
+        """
+
+        # Is this already cached? If so we don't need to go to all this work
+        if (
+            self._map3d is not None
+            and self._history_soft is not None
+            and self.obs_count == self._3d_last_updated
+        ):
+            return (*self._map3d, self._history_soft)
+
+        # Convert metric measurements to discrete
+        # Gets the xyz correctly - for now everything is assumed to be within the correct distance of origin
+        xyz, _, counts, _ = self.semantic_memory.get_pointcloud()
+        xyz, counts = xyz.to("cpu"), counts.to("cpu")
+        # print(counts)
+        # if xyz is not None:
+        #     counts = torch.ones(xyz.shape[0])
+        obs_ids = self.semantic_memory._obs_counts
+        if xyz is None:
+            xyz = torch.zeros((0, 3))
+            counts = torch.zeros((0))
+            obs_ids = torch.zeros((0))
+
+        xyz = xyz.to("cpu")
+        xyz = ((xyz / self.semantic_memory_resolution) + self.semantic_memory_origin + 0.5).long()
+        xyz[xyz[:, -1] < 0, -1] = 0
+
+        # Crop to robot height
+        min_height = int(self.obs_min_height / self.semantic_memory_resolution)
+        max_height = int(self.obs_max_height / self.semantic_memory_resolution)
+        # print('min_height', min_height, 'max_height', max_height)
+        grid_size = self.semantic_memory_size + [max_height]
+        grid_size = torch.tensor(grid_size, device="cpu")
+
+        # Mask out obstacles only above a certain height
+        obs_mask = xyz[:, -1] < max_height
+        xyz = xyz[obs_mask, :]
+        counts = counts[obs_mask][:, None]
+        # print(counts)
+        obs_ids = obs_ids[obs_mask][:, None]
+        obs_ids = obs_ids.to("cpu")
+
+        # voxels[x_coords, y_coords, z_coords] = 1
+        voxels = scatter3d(xyz, counts, grid_size)
+        history_ids = scatter3d(xyz, obs_ids, grid_size, "max")
+
+        # Compute the obstacle voxel grid based on what we've seen
+        # obstacle_voxels = voxels[:, :, min_height:max_height]
+        # obstacles_soft = torch.sum(obstacle_voxels, dim=-1)
+        # obstacles = obstacles_soft > self.obs_min_density
+
+        history_ids = history_ids[:, :, min_height:max_height]
+        history_soft = torch.max(history_ids, dim=-1).values
+        history_soft = torch.from_numpy(
+            maximum_filter(history_soft.float().numpy(), size=kernel)
+        )
+
+        # if self._remove_visited_from_obstacles:
+        #     # Remove "visited" points containing observations of the robot
+        #     obstacles *= (1 - self._visited).bool()
+
+        # if self.dilate_obstacles_kernel is not None:
+        #     obstacles = binary_dilation(
+        #         obstacles.float().unsqueeze(0).unsqueeze(0),
+        #         self.dilate_obstacles_kernel,
+        #     )[0, 0].bool()
+
+        # # Explored area = only floor mass
+        # # floor_voxels = voxels[:, :, :min_height]
+        # explored_soft = torch.sum(voxels, dim=-1)
+
+        # # Add explored radius around the robot, up to min depth
+        # explored = explored_soft > 0
+        # explored = (torch.zeros_like(explored) + self._visited).to(
+        #     torch.bool
+        # ) | explored
+
+        # # Set the boundary in case the robot runs out from the environment
+        # obstacles[0:30, :] = True
+        # obstacles[-30:, :] = True
+        # obstacles[:, 0:30] = True
+        # obstacles[:, -30:] = True
+        # # Generate exploration heuristic to prevent robot from staying around the boundary
+        # if history_soft is not None:
+        #     history_soft[0:35, :] = history_soft.max().item()
+        #     history_soft[-35:, :] = history_soft.max().item()
+        #     history_soft[:, 0:35] = history_soft.max().item()
+        #     history_soft[:, -35:] = history_soft.max().item()
+
+        # # Update cache
+        self._map3d = (voxels)
+        self._3d_last_updated = self.obs_count
+        self._history_soft = history_soft
+        return voxels, history_soft
 
     def process_rgbd_images(
         self,
@@ -218,14 +314,23 @@ class VisualGroundingAlgorithm:
         )
 
         with torch.no_grad():
-            # Image.fromarray(rgb.permute(1, 2, 0).numpy()).save("test.jpg")
-            rgb, features = self.encoder.run_mask_siglip(
-                rgb, self.image_shape
-            )  # type:ignore
-            rgb, features = rgb.squeeze(), features.squeeze()
+            if self.encoder is not None:
+                rgb, features = self.encoder.run_mask_siglip(
+                    rgb, self.image_shape
+                )  # type:ignore
+                rgb, features = rgb.squeeze(), features.squeeze()
+            else:
+                features = None
+                rgb = F.interpolate(
+                    rgb.unsqueeze(0),
+                    size=self.image_shape,
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze()
 
         valid_xyz = world_xyz[~mask]
-        features = features[~mask]
+        if features is not None:
+            features = features[~mask]
         valid_rgb = rgb.permute(1, 2, 0)[~mask]
         if len(valid_xyz) != 0:
             self.add_to_semantic_memory(valid_xyz, features, valid_rgb)
