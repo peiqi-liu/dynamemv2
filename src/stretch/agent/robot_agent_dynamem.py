@@ -224,7 +224,10 @@ class RobotAgent(RobotAgentBase):
             # Use SIGLip-so400m for accurate inference
             # We personally feel that Siglipv1 is better than Siglipv2, but we still include the Siglipv2 in src/stretch/perception/encoders/ for future reference
             self.encoder = MaskSiglipEncoder(
-                version="so400m", feature_matching_threshold=0.14, device=self.device
+                version="so400m",
+                feature_matching_threshold=0.14,
+                device=self.device,
+                engine_path=parameters.get("trt_engine_path", None),
             )
 
         # You can see a clear difference in hyperparameter selection in different querying strategies
