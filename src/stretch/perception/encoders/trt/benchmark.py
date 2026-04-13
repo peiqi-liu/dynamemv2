@@ -162,54 +162,21 @@ BATCH = args.batch
 ITERS = args.iters
 WARMUP = args.warmup
 
-print(f"Loading encoders (version={args.version}) ...")
-enc_old = MaskSiglipEncoderOld(device=DEVICE, version=args.version)
-enc_old.model.eval()
-
-enc_new = MaskSiglipEncoderNew(device=DEVICE, version=args.version)
-enc_new.model.eval()
-
-enc_fp16 = MaskSiglipEncoderNew(device=DEVICE, version=args.version)
-enc_fp16.model.eval()
-enc_fp16.model = enc_fp16.model.half()
-
 rng = np.random.default_rng(42)
 np_images = [
     rng.integers(0, 256, size=(IMAGE_SHAPE[0], IMAGE_SHAPE[1], 3), dtype=np.uint8)
     for _ in range(BATCH)
 ]
+image_shapes = [IMAGE_SHAPE] * BATCH
 
 def make_input(encoder, images):
     inp = encoder.processor(images=images, padding="max_length", return_tensors="pt")
     return {k: v.to(DEVICE) for k, v in inp.items()}
 
-x_old  = make_input(enc_old, np_images)
-x_new  = make_input(enc_new, np_images)
-x_fp16 = {k: v.half() if v.dtype == torch.float32 else v for k, v in make_input(enc_fp16, np_images).items()}
-image_shapes = [IMAGE_SHAPE] * BATCH
-
-# ---------------------------------------------------------------------------
-# v4: TRT setup (optional)
-# ---------------------------------------------------------------------------
-trt_context = None
-trt_input_buf = None
-trt_output_buf = None
-
-if args.engine is not None:
-    import tensorrt as trt
-    print(f"Loading TRT engine from {args.engine} ...")
-    trt_logger = trt.Logger(trt.Logger.WARNING)
-    runtime = trt.Runtime(trt_logger)
-    with open(args.engine, "rb") as f:
-        engine = runtime.deserialize_cuda_engine(f.read())
-    trt_context = engine.create_execution_context()
-
-    # Use fp16 model to build SiglipMaskModule for output shape info
-    _pt_module = SiglipMaskModule(enc_fp16.model, IMAGE_SHAPE).to(DEVICE).half().eval()
-    out_shape = (BATCH, IMAGE_SHAPE[0], IMAGE_SHAPE[1], _pt_module.head_ln.normalized_shape[0])
-    trt_input_buf  = x_fp16["pixel_values"].clone()
-    trt_output_buf = torch.empty(out_shape, dtype=torch.float16, device=DEVICE)
-    print("TRT engine loaded.")
+def free_encoder(enc):
+    del enc.model
+    del enc
+    torch.cuda.empty_cache()
 
 # ---------------------------------------------------------------------------
 # Timing helper
@@ -232,18 +199,35 @@ def bench(fn, warmup, iters, label):
     return ms_per
 
 # ---------------------------------------------------------------------------
-# Benchmark
+# Benchmark — load each model separately to avoid OOM
 # ---------------------------------------------------------------------------
-print(f"\n[Benchmark]  batch={BATCH}  output={IMAGE_SHAPE}  iters={ITERS}")
+print(f"\n[Benchmark]  version={args.version}  batch={BATCH}  output={IMAGE_SHAPE}  iters={ITERS}")
 
+print("Loading v1 ...")
+enc_old = MaskSiglipEncoderOld(device=DEVICE, version=args.version)
+enc_old.model.eval()
+x_old = make_input(enc_old, np_images)
 ms_old = bench(
     lambda: enc_old.extract_per_pixel_features(x_old, image_shapes),
     WARMUP, ITERS, "v1: old (fp32, cpu interp)"
 )
+free_encoder(enc_old)
+
+print("Loading v2 ...")
+enc_new = MaskSiglipEncoderNew(device=DEVICE, version=args.version)
+enc_new.model.eval()
+x_new = make_input(enc_new, np_images)
 ms_new = bench(
     lambda: enc_new.extract_per_pixel_features(x_new, image_shapes),
     WARMUP, ITERS, "v2: optimized (fp32, gpu interp, skip head)"
 )
+free_encoder(enc_new)
+
+print("Loading v3 ...")
+enc_fp16 = MaskSiglipEncoderNew(device=DEVICE, version=args.version)
+enc_fp16.model.eval()
+enc_fp16.model = enc_fp16.model.half()
+x_fp16 = {k: v.half() if v.dtype == torch.float32 else v for k, v in make_input(enc_fp16, np_images).items()}
 ms_fp16 = bench(
     lambda: enc_fp16.extract_per_pixel_features(x_fp16, image_shapes),
     WARMUP, ITERS, "v3: optimized fp16"
@@ -251,7 +235,24 @@ ms_fp16 = bench(
 
 results = {"v1": ms_old, "v2": ms_new, "v3": ms_fp16}
 
-if trt_context is not None:
+# ---------------------------------------------------------------------------
+# v4: TRT setup (optional)
+# ---------------------------------------------------------------------------
+if args.engine is not None:
+    import tensorrt as trt
+    print(f"Loading TRT engine from {args.engine} ...")
+    trt_logger = trt.Logger(trt.Logger.WARNING)
+    runtime = trt.Runtime(trt_logger)
+    with open(args.engine, "rb") as f:
+        engine = runtime.deserialize_cuda_engine(f.read())
+    trt_context = engine.create_execution_context()
+
+    _pt_module = SiglipMaskModule(enc_fp16.model, IMAGE_SHAPE).to(DEVICE).half().eval()
+    out_shape = (BATCH, IMAGE_SHAPE[0], IMAGE_SHAPE[1], _pt_module.head_ln.normalized_shape[0])
+    trt_input_buf  = x_fp16["pixel_values"].clone()
+    trt_output_buf = torch.empty(out_shape, dtype=torch.float16, device=DEVICE)
+    print("TRT engine loaded.")
+
     def run_trt():
         trt_input_buf.copy_(x_fp16["pixel_values"])
         trt_context.execute_v2([trt_input_buf.data_ptr(), trt_output_buf.data_ptr()])
@@ -259,6 +260,8 @@ if trt_context is not None:
 
     ms_trt = bench(run_trt, WARMUP, ITERS, "v4: TensorRT fp16 (+cpu transfer)")
     results["v4"] = ms_trt
+
+free_encoder(enc_fp16)
 
 print(f"\n{'='*65}")
 print(f"  v1 → v2:  {ms_old/ms_new:.2f}x  ({ms_old:.2f} ms → {ms_new:.2f} ms)")
