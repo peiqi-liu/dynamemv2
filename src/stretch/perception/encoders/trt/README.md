@@ -12,25 +12,44 @@ TensorRT may also be installed via the NVIDIA TensorRT SDK instead of pip depend
 
 ---
 
-Benchmarked on RTX 4070 (36 SMs), batch=1, output=(480, 640), siglip-base-patch16-224.
+Benchmarked on RTX 4070 (36 SMs), batch=1, output=(480, 640).
 Benchmark script: `benchmark.py` (versions 1–3) and `infer_trt.py` (version 4).
 
 ---
 
 ## Results
 
-All four versions benchmarked together with `benchmark.py --engine siglip_mask.engine` (same `bench()` function, all include `.cpu()` transfer):
+### siglip-base-patch16-224
+
+```bash
+python3 benchmark.py --version base --iters 50 --engine siglip_mask.engine
+```
 
 | # | Version | ms/iter | Peak mem | Speedup vs v1 |
 |---|---------|---------|----------|---------------|
-| 1 | Original PyTorch fp32 | 1089 ms | 2501 MB | 1.0x |
-| 2 | Optimized PyTorch fp32 (skip head + gpu interp) | 390 ms | 4291 MB | 2.79x |
-| 3 | Optimized PyTorch fp16 | 197 ms | 3388 MB | 5.53x |
-| 4 | TensorRT fp16 | 194 ms | 2486 MB | 5.61x |
+| 1 | Original PyTorch fp32 | 1127 ms | 800 MB | 1.0x |
+| 2 | Optimized PyTorch fp32 (skip head + gpu interp) | 386 ms | 2591 MB | 2.92x |
+| 3 | Optimized PyTorch fp16 | 202 ms | 1328 MB | 5.58x |
+| 4 | TensorRT fp16 | 192 ms | 877 MB | 5.86x |
 
 TRT output verification (`infer_trt.py`): max diff 0.007202, mean diff 0.000284 ✅
 
-Note: v3 → v4 is only **1.01x** on RTX 4070 (36 SMs). TRT benefit is expected to be larger on RTX 3080/3090 (68/82 SMs).
+Note: v3 → v4 is only **1.05x** on RTX 4070 (36 SMs). TRT benefit is expected to be larger on RTX 3080/3090 (68/82 SMs).
+
+### siglip-so400m-patch14-384
+
+```bash
+python3 benchmark.py --version so400m --iters 50 --engine siglip_mask_so400m.engine
+```
+
+| # | Version | ms/iter | Peak mem | Speedup vs v1 |
+|---|---------|---------|----------|---------------|
+| 1 | Original PyTorch fp32 | 1611 ms | 3526 MB | 1.0x |
+| 2 | Optimized PyTorch fp32 (skip head + gpu interp) | 618 ms | 6078 MB | 2.61x |
+| 3 | Optimized PyTorch fp16 | 324 ms | 3082 MB | 4.97x |
+| 4 | TensorRT fp16 | 299 ms | 2399 MB | 5.39x |
+
+Note: v3 → v4 is **1.09x** on RTX 4070 (36 SMs).
 
 ---
 
@@ -93,44 +112,43 @@ H = W = vm.config.image_size // vm.config.patch_size
 
 ### v4 — TensorRT fp16
 
+> **Default: `siglip-so400m-patch14-384`**. For `siglip-base-patch16-224`, replace `--version so400m` with `--version base` and use `siglip_mask.onnx` / `siglip_mask.engine` as filenames.
+
 **a) Wrap pipeline into nn.Module** (`trt/siglip_trt_module.py`)
 
 `MaskSiglipEncoder` is a plain Python class, not `nn.Module`, so it cannot be exported directly.
 `SiglipMaskModule` re-implements the full forward as a single `nn.Module`:
-`pixel_values [1, 3, 224, 224] fp16 → features [1, 480, 640, 768] fp16`
-
+`pixel_values [1, 3, 384, 384] fp16 → features [1, 480, 640, 1152] fp16`
 
 **b) Export to ONNX** (`trt/export_onnx.py`)
 
 Exports `SiglipMaskModule` to ONNX opset 18 via `torch.onnx.export`.
-Then verifies output against PyTorch using `onnxruntime`:
-- max diff: 0.0027, mean diff: 0.00009 ✅ (within fp16 tolerance)
 
 ```bash
-python export_onnx.py --version base --H 480 --W 640 --output siglip_mask.onnx
+python export_onnx.py --version so400m --H 480 --W 640 --output siglip_mask_so400m.onnx
 ```
 
 **c) Compile ONNX to TRT engine** (`trt/build_engine.py`)
 
 Parses the ONNX model and builds a TRT engine with fp16 enabled.
-Compilation takes ~2 minutes on 4070. Engine is saved to disk and reused.
+Compilation takes ~3 minutes on 4070. Engine is saved to disk and reused.
 
 **Note: TRT engines are GPU-specific.** An engine compiled on 4070 cannot run on 3080/3090.
 The engine must be recompiled on each target machine (ONNX export can be reused across machines).
 
 ```bash
-python build_engine.py --onnx siglip_mask.onnx --engine siglip_mask.engine
+python build_engine.py --onnx siglip_mask_so400m.onnx --engine siglip_mask_so400m.engine
 # or via CLI
-trtexec --onnx=siglip_mask.onnx --fp16 --saveEngine=siglip_mask.engine
+trtexec --onnx=siglip_mask_so400m.onnx --fp16 --saveEngine=siglip_mask_so400m.engine
 ```
+
 **d) Verify TRT output correctness (Optional)** (`trt/infer_trt.py`)
 
 Loads TRT engine and checks output matches PyTorch fp16 within fp16 tolerance.
 Run this after building the engine to confirm correctness before deployment.
 
 ```bash
-python infer_trt.py --version base --H 480 --W 640 --engine siglip_mask.engine
-# Verification: max diff 0.007202, mean diff 0.000284 ✅
+python infer_trt.py --version so400m --H 480 --W 640 --engine siglip_mask_so400m.engine
 ```
 
 **e) Integrate TRT into MaskSiglipEncoder** (`siglip_encoder.py`, line ~143)
@@ -143,7 +161,7 @@ The encoder is instantiated in `robot_agent_dynamem.py:226` via `create_obstacle
 To enable TRT, add your `trt_engine_path` to the YAML config:
 ```yaml
 # src/stretch/config/default_planner.yaml
-trt_engine_path: src/stretch/perception/encoders/trt/siglip_mask.engine
+trt_engine_path: src/stretch/perception/encoders/trt/siglip_mask_so400m.engine
 ```
 
 The engine path is then picked up automatically:
