@@ -101,12 +101,20 @@ class VisualGroundingAlgorithm:
         self.last_relative_rotation = np.eye(3, dtype=np.float32)
         self.last_relative_yaw = 0.0
         self.last_pose_estimate_info = None
-        self.semantic_icp_feature_similarity_threshold = 0.24
-        self.semantic_icp_feature_match_topk = 4
-        self.semantic_icp_depth_consistency_max_error = 0.1
+        # True: feature-guided semantic ICP. False: vanilla geometric ICP.
+        self.semantic_icp_use_feature_matching = False
+        self.semantic_icp_feature_similarity_threshold = 0.26
+        self.semantic_icp_feature_match_topk = 3
+        self.semantic_icp_depth_consistency_max_error = 0.08
         self.semantic_icp_rgb_consistency_max_error = 0.18
         self.semantic_icp_max_iteration_rotation_change_deg = 5.0
-        self.semantic_icp_max_total_rotation_change_deg = 20.0
+        self.semantic_icp_local_map_radius = 2.0
+        self.semantic_icp_local_map_min_points = 256
+        self.semantic_icp_local_map_max_points = 8192
+        self.semantic_icp_min_correspondences = 20
+        self.semantic_icp_nearby_init_radius_scale = 2.5
+        self.semantic_icp_nearby_init_min_correspondences = 10
+        self.semantic_icp_nearby_init_max_blend = 0.45
         self.semantic_icp_correspondence_distance = max(
             0.15, semantic_memory_resolution * 3
         )
@@ -134,10 +142,13 @@ class VisualGroundingAlgorithm:
             "mean_similarity": float("-inf"),
             "reason": "semantic_icp_not_run",
         }
+        if self.semantic_icp_use_feature_matching and (
+            features is None or self.semantic_memory.features is None
+        ):
+            default_info["reason"] = "missing_features"
+            return pose_guess, default_info
         if (
-            features is None
-            or self.semantic_memory.points is None
-            or self.semantic_memory.features is None
+            self.semantic_memory.points is None
             or len(self.semantic_memory.points) == 0
             or len(camera_xyz) == 0
         ):
@@ -146,7 +157,9 @@ class VisualGroundingAlgorithm:
         estimated_pose, pose_info = estimate_semantic_icp_pose(
             source_points=camera_xyz.to(self.device),
             target_points=self.semantic_memory.points,
-            source_features=features.to(self.device),
+            source_features=(
+                features.to(self.device) if features is not None else None
+            ),
             target_features=self.semantic_memory.features,
             source_rgb=source_rgb.to(self.device) if source_rgb is not None else None,
             target_rgb=self.semantic_memory.rgb,
@@ -156,11 +169,17 @@ class VisualGroundingAlgorithm:
             feature_similarity_threshold=self.semantic_icp_feature_similarity_threshold,
             rgb_consistency_max_error=self.semantic_icp_rgb_consistency_max_error,
             depth_consistency_max_error=self.semantic_icp_depth_consistency_max_error,
+            use_feature_matching=self.semantic_icp_use_feature_matching,
             max_iteration_rotation_change_deg=self.semantic_icp_max_iteration_rotation_change_deg,
-            max_total_rotation_change_deg=self.semantic_icp_max_total_rotation_change_deg,
+            nearby_init_radius_scale=self.semantic_icp_nearby_init_radius_scale,
+            nearby_init_min_correspondences=self.semantic_icp_nearby_init_min_correspondences,
+            nearby_init_max_blend=self.semantic_icp_nearby_init_max_blend,
+            local_crop_radius=self.semantic_icp_local_map_radius,
+            local_crop_min_points=self.semantic_icp_local_map_min_points,
+            local_crop_max_points=self.semantic_icp_local_map_max_points,
             correspondence_distance=self.semantic_icp_correspondence_distance,
             max_iterations=16,
-            min_correspondences=16,
+            min_correspondences=self.semantic_icp_min_correspondences,
         )
         if estimated_pose is None:
             return pose_guess, pose_info
@@ -184,6 +203,7 @@ class VisualGroundingAlgorithm:
         message = (
             "[semantic_icp]"
             f" obs={obs_id}"
+            f" mode={pose_info.get('feature_mode', 'semantic')}"
             f" success={pose_info.get('success', False)}"
             f" corr={pose_info.get('num_correspondences', 0)}"
             f" reason={pose_info.get('reason', 'unknown')}"
@@ -327,6 +347,9 @@ class VisualGroundingAlgorithm:
         intrinsics_np = np.array(intrinsics, copy=True)
         # Keep ICP initialization independent of external/GT pose.
         pose_guess = self._get_pose_guess(None)
+        # pose[:3, 3] += np.random.randn(*pose[:3, 3].shape) * 0.3
+        # pose[:3, :3] += np.random.randn(*pose[:3, :3].shape) * 0.1
+        # pose_guess = self._get_pose_guess(pose)
 
         # Process data: reshaping images, computing xyz coordinate, depth filtering
         rgb, depth = torch.Tensor(rgb_np), torch.Tensor(depth_np)

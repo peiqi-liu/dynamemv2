@@ -353,15 +353,20 @@ def estimate_semantic_icp_pose(
     max_iterations: int = 8,
     min_correspondences: int = 16,
     chunk_size: int = 2048,
+    use_feature_matching: bool = True,
     optimize_rotation: bool = True,
     max_iteration_rotation_change_deg: Optional[float] = None,
-    max_total_rotation_change_deg: Optional[float] = None,
     nearby_init_radius_scale: float = 3.0,
     nearby_init_min_correspondences: int = 8,
     nearby_init_max_blend: float = 0.6,
+    local_crop_radius: Optional[float] = None,
+    local_crop_min_points: int = 128,
+    local_crop_max_points: int = 8192,
 ) -> Tuple[Optional[Tensor], Dict[str, Union[bool, float, int, str]]]:
     """
-    Estimate full SE(3) from a feature-guided ICP loop (joint rotation and translation).
+    Estimate full SE(3) with ICP (joint rotation and translation).
+    If use_feature_matching is True, correspondences are filtered by semantic features.
+    If False, correspondences are purely geometric nearest neighbors (vanilla ICP).
     """
     info: Dict[str, Union[bool, float, int, str]] = {
         "success": False,
@@ -378,7 +383,7 @@ def estimate_semantic_icp_pose(
     ):
         info["reason"] = "empty_pointcloud"
         return None, info
-    if source_features is None or target_features is None:
+    if use_feature_matching and (source_features is None or target_features is None):
         info["reason"] = "missing_features"
         return None, info
 
@@ -386,8 +391,11 @@ def estimate_semantic_icp_pose(
     dtype = target_points.dtype
     source_points = source_points.to(device=device, dtype=dtype)
     target_points = target_points.to(device=device, dtype=dtype)
-    source_features = source_features.to(device=device, dtype=dtype)
-    target_features = target_features.to(device=device, dtype=dtype)
+    if source_features is not None:
+        source_features = source_features.to(device=device, dtype=dtype)
+    if target_features is not None:
+        target_features = target_features.to(device=device, dtype=dtype)
+    init_pose_tensor = _as_pose_tensor(init_pose, device=device, dtype=dtype)
     if source_rgb is not None and len(source_rgb) != len(source_points):
         info["reason"] = "invalid_source_rgb_size"
         return None, info
@@ -399,16 +407,23 @@ def estimate_semantic_icp_pose(
     if target_rgb is not None:
         target_rgb = _normalize_rgb_for_matching(target_rgb.to(device=device))
 
-    source_mask = torch.isfinite(source_points).all(dim=-1) & torch.isfinite(source_features).all(dim=-1)
-    target_mask = torch.isfinite(target_points).all(dim=-1) & torch.isfinite(target_features).all(dim=-1)
+    source_mask = torch.isfinite(source_points).all(dim=-1)
+    target_mask = torch.isfinite(target_points).all(dim=-1)
+    if use_feature_matching:
+        if source_features is None or target_features is None:
+            info["reason"] = "missing_features"
+            return None, info
+        source_mask = source_mask & torch.isfinite(source_features).all(dim=-1)
+        target_mask = target_mask & torch.isfinite(target_features).all(dim=-1)
     if source_rgb is not None:
         source_mask = source_mask & torch.isfinite(source_rgb).all(dim=-1)
     if target_rgb is not None:
         target_mask = target_mask & torch.isfinite(target_rgb).all(dim=-1)
     source_points = source_points[source_mask]
-    source_features = source_features[source_mask]
     target_points = target_points[target_mask]
-    target_features = target_features[target_mask]
+    if use_feature_matching:
+        source_features = source_features[source_mask]
+        target_features = target_features[target_mask]
     if source_rgb is not None:
         source_rgb = source_rgb[source_mask]
     if target_rgb is not None:
@@ -418,100 +433,221 @@ def estimate_semantic_icp_pose(
         info["reason"] = "invalid_points"
         return None, info
 
+    local_crop_used = False
+    local_crop_count = 0
+    if (
+        init_pose is not None
+        and local_crop_radius is not None
+        and local_crop_radius > 0.0
+    ):
+        local_dists = torch.linalg.norm(
+            target_points - init_pose_tensor[:3, 3][None, :], dim=-1
+        )
+        local_mask = local_dists <= local_crop_radius
+        local_crop_count = int(torch.count_nonzero(local_mask).item())
+        if local_crop_count >= local_crop_min_points:
+            local_indices = torch.nonzero(local_mask, as_tuple=False).squeeze(1)
+            if local_crop_count > local_crop_max_points:
+                local_dists_sel = local_dists[local_indices]
+                keep_local = torch.argsort(local_dists_sel)[:local_crop_max_points]
+                local_indices = local_indices[keep_local]
+            target_points = target_points[local_indices]
+            if use_feature_matching:
+                target_features = target_features[local_indices]
+            if target_rgb is not None:
+                target_rgb = target_rgb[local_indices]
+            local_crop_used = True
+
+    if len(target_points) == 0:
+        info["reason"] = "empty_target_after_crop"
+        return None, info
+
+    info["local_crop_used"] = local_crop_used
+    info["local_crop_count"] = int(local_crop_count)
+
     if len(source_points) > max_source_points:
         keep = torch.randperm(len(source_points), device=source_points.device)[:max_source_points]
         source_points = source_points[keep]
-        source_features = source_features[keep]
+        if use_feature_matching:
+            source_features = source_features[keep]
         if source_rgb is not None:
             source_rgb = source_rgb[keep]
-    source_features = F.normalize(source_features, p=2, dim=-1)
-    target_features = F.normalize(target_features, p=2, dim=-1)
+    if use_feature_matching:
+        source_features = F.normalize(source_features, p=2, dim=-1)
+        target_features = F.normalize(target_features, p=2, dim=-1)
 
-    pose = _as_pose_tensor(init_pose, device=device, dtype=dtype).clone()
+    pose = init_pose_tensor.clone()
     init_rotation = pose[:3, :3].clone()
     init_translation = pose[:3, 3].clone()
 
-    match_scores, match_indices = _chunked_feature_topk(
-        source_features, target_features, topk=feature_match_topk, chunk_size=chunk_size
-    )
-    candidate_targets = target_points[match_indices]
-    rotated_source = source_points @ pose[:3, :3].T
-    translation_hypotheses = candidate_targets - rotated_source[:, None, :]
-    valid_hypotheses = match_scores >= feature_similarity_threshold
-    if source_rgb is not None and target_rgb is not None:
-        candidate_target_rgb = target_rgb[match_indices]
-        rgb_error = torch.linalg.norm(
-            source_rgb[:, None, :] - candidate_target_rgb,
-            dim=-1,
-        )
-        valid_hypotheses = valid_hypotheses & (rgb_error <= rgb_consistency_max_error)
-    if init_pose is not None:
-        init_pose_tensor = _as_pose_tensor(init_pose, device=device, dtype=dtype)
-        candidate_targets_in_init_camera = transform_points(
-            candidate_targets.reshape(-1, 3),
-            torch.linalg.inv(init_pose_tensor),
-        ).reshape_as(candidate_targets)
-        source_depth = source_points[:, None, 2]
-        target_depth = candidate_targets_in_init_camera[..., 2]
-        depth_error = (target_depth - source_depth).abs()
-        valid_hypotheses = valid_hypotheses & (
-            (source_depth > min_valid_depth)
-            & (target_depth > min_valid_depth)
-            & (depth_error <= depth_consistency_max_error)
-        )
-    if not torch.any(valid_hypotheses):
-        info["reason"] = "all_hypotheses_rejected"
-        return pose, info
-
-    flat_translations = translation_hypotheses[valid_hypotheses]
-    flat_scores = match_scores[valid_hypotheses].clamp_min(1e-3)
-    seed_translation, seed_inliers = _semantic_translation_seed(
-        flat_translations,
-        flat_scores,
-        bin_size=max(voxel_size, correspondence_distance * 0.5),
-    )
-
-    # Softly blend nearby-init translation with semantic-mode seed.
-    # This keeps temporal consistency without being too strict.
-    pose[:3, 3] = seed_translation
     nearby_init_support = 0
     nearby_init_blend = 0.0
-    if init_pose is not None:
-        nearby_radius = max(
-            correspondence_distance * nearby_init_radius_scale,
-            voxel_size * 4.0,
-        )
-        nearby_init = torch.linalg.norm(flat_translations - init_translation, dim=-1) <= nearby_radius
-        nearby_init_support = int(torch.count_nonzero(nearby_init).item())
-        required_nearby = min(
-            max(nearby_init_min_correspondences, max(4, min_correspondences // 2)),
-            len(flat_translations),
-        )
-        if nearby_init_support >= required_nearby and nearby_init_support > 0:
-            nearby_translation = _weighted_mean(
-                flat_translations[nearby_init], flat_scores[nearby_init]
-            )
-            support_ratio = nearby_init_support / max(1, len(flat_translations))
-            nearby_init_blend = min(nearby_init_max_blend, support_ratio)
-            pose[:3, 3] = (
-                (1.0 - nearby_init_blend) * seed_translation
-                + nearby_init_blend * nearby_translation
-            )
-
-    row_ids = torch.arange(source_points.shape[0], device=device)
+    seed_support = 0
     min_translation_delta = max(voxel_size * 0.05, 1e-4)
     min_rotation_delta = 1e-3
     max_iter_rot_rad = None
     if max_iteration_rotation_change_deg is not None:
         max_iter_rot_rad = np.deg2rad(max_iteration_rotation_change_deg)
-    max_total_rot_rad = None
-    if max_total_rotation_change_deg is not None:
-        max_total_rot_rad = np.deg2rad(max_total_rotation_change_deg)
-    rotation_guard_triggered = False
     iteration_rotation_limited = 0
 
-    for iteration in range(max_iterations):
-        pose_before_update = pose.clone()
+    if use_feature_matching:
+        info["feature_mode"] = "semantic"
+        match_scores, match_indices = _chunked_feature_topk(
+            source_features, target_features, topk=feature_match_topk, chunk_size=chunk_size
+        )
+        candidate_targets = target_points[match_indices]
+        rotated_source = source_points @ pose[:3, :3].T
+        translation_hypotheses = candidate_targets - rotated_source[:, None, :]
+        valid_hypotheses = match_scores >= feature_similarity_threshold
+        if source_rgb is not None and target_rgb is not None:
+            candidate_target_rgb = target_rgb[match_indices]
+            rgb_error = torch.linalg.norm(
+                source_rgb[:, None, :] - candidate_target_rgb,
+                dim=-1,
+            )
+            valid_hypotheses = valid_hypotheses & (rgb_error <= rgb_consistency_max_error)
+        if init_pose is not None:
+            candidate_targets_in_init_camera = transform_points(
+                candidate_targets.reshape(-1, 3),
+                torch.linalg.inv(init_pose_tensor),
+            ).reshape_as(candidate_targets)
+            source_depth = source_points[:, None, 2]
+            target_depth = candidate_targets_in_init_camera[..., 2]
+            depth_error = (target_depth - source_depth).abs()
+            valid_hypotheses = valid_hypotheses & (
+                (source_depth > min_valid_depth)
+                & (target_depth > min_valid_depth)
+                & (depth_error <= depth_consistency_max_error)
+            )
+        if not torch.any(valid_hypotheses):
+            info["reason"] = "all_hypotheses_rejected"
+            return pose, info
+
+        flat_translations = translation_hypotheses[valid_hypotheses]
+        flat_scores = match_scores[valid_hypotheses].clamp_min(1e-3)
+        seed_translation, seed_inliers = _semantic_translation_seed(
+            flat_translations,
+            flat_scores,
+            bin_size=max(voxel_size, correspondence_distance * 0.5),
+        )
+        pose[:3, 3] = seed_translation
+        seed_support = int(torch.count_nonzero(seed_inliers).item())
+        if init_pose is not None:
+            nearby_radius = max(
+                correspondence_distance * nearby_init_radius_scale,
+                voxel_size * 4.0,
+            )
+            nearby_init = (
+                torch.linalg.norm(flat_translations - init_translation, dim=-1) <= nearby_radius
+            )
+            nearby_init_support = int(torch.count_nonzero(nearby_init).item())
+            required_nearby = min(
+                max(nearby_init_min_correspondences, max(4, min_correspondences // 2)),
+                len(flat_translations),
+            )
+            if nearby_init_support >= required_nearby and nearby_init_support > 0:
+                nearby_translation = _weighted_mean(
+                    flat_translations[nearby_init], flat_scores[nearby_init]
+                )
+                support_ratio = nearby_init_support / max(1, len(flat_translations))
+                nearby_init_blend = min(nearby_init_max_blend, support_ratio)
+                pose[:3, 3] = (
+                    (1.0 - nearby_init_blend) * seed_translation
+                    + nearby_init_blend * nearby_translation
+                )
+
+        row_ids = torch.arange(source_points.shape[0], device=device)
+        for iteration in range(max_iterations):
+            transformed_source = transform_points(source_points, pose)
+            dists = torch.linalg.norm(candidate_targets - transformed_source[:, None, :], dim=-1)
+            valid_matches = torch.ones_like(match_scores, dtype=torch.bool)
+            if source_rgb is not None and target_rgb is not None:
+                valid_matches = valid_matches & (rgb_error <= rgb_consistency_max_error)
+            candidate_targets_in_camera = transform_points(
+                candidate_targets.reshape(-1, 3),
+                torch.linalg.inv(pose),
+            ).reshape_as(candidate_targets)
+            source_depth = source_points[:, None, 2]
+            target_depth = candidate_targets_in_camera[..., 2]
+            depth_error = (target_depth - source_depth).abs()
+            valid_matches = valid_matches & (
+                (source_depth > min_valid_depth)
+                & (target_depth > min_valid_depth)
+                & (depth_error <= depth_consistency_max_error)
+            )
+            valid_matches = valid_matches & (match_scores >= feature_similarity_threshold)
+            scores = dists / max(correspondence_distance, 1e-6) - match_scores
+            scores = scores.masked_fill(~valid_matches, float("inf"))
+            best_idx = scores.argmin(dim=1)
+            best_targets = candidate_targets[row_ids, best_idx]
+            best_dists = dists[row_ids, best_idx]
+            best_sims = match_scores[row_ids, best_idx]
+            row_has_valid = valid_matches.any(dim=1)
+
+            current_distance = correspondence_distance * (
+                1.5 - 0.5 * iteration / max(1, max_iterations - 1)
+            )
+            inliers = (
+                row_has_valid
+                & (best_sims >= feature_similarity_threshold)
+                & (best_dists <= current_distance)
+                & torch.isfinite(best_dists)
+            )
+            if torch.count_nonzero(inliers) < min_correspondences:
+                break
+
+            src_corr = source_points[inliers]
+            tgt_corr = best_targets[inliers]
+            weights = best_sims[inliers].clamp_min(1e-3)
+            residuals = best_dists[inliers]
+            trim_threshold = max(
+                correspondence_distance,
+                torch.quantile(residuals, 0.75).item() if len(residuals) > 1 else 0.0,
+            )
+            trimmed = residuals <= trim_threshold
+            if torch.count_nonzero(trimmed) >= min_correspondences:
+                src_corr = src_corr[trimmed]
+                tgt_corr = tgt_corr[trimmed]
+                weights = weights[trimmed]
+
+            if optimize_rotation:
+                proposed_rotation, proposed_translation = _weighted_rigid_transform(
+                    source_points=src_corr,
+                    target_points=tgt_corr,
+                    weights=weights,
+                )
+                proposed_delta_rotation = _rotation_angle_radians(
+                    proposed_rotation @ pose[:3, :3].T
+                )
+                if (
+                    max_iter_rot_rad is not None
+                    and proposed_delta_rotation.item() > max_iter_rot_rad
+                ):
+                    iteration_rotation_limited += 1
+                    new_rotation = pose[:3, :3]
+                    rotated_src = src_corr @ new_rotation.T
+                    offsets = tgt_corr - rotated_src
+                    new_translation = _weighted_mean(offsets, weights)
+                    delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
+                else:
+                    new_rotation = proposed_rotation
+                    new_translation = proposed_translation
+                    delta_rotation = proposed_delta_rotation
+            else:
+                new_rotation = pose[:3, :3]
+                rotated_src = src_corr @ new_rotation.T
+                offsets = tgt_corr - rotated_src
+                new_translation = _weighted_mean(offsets, weights)
+                delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
+            delta_translation = torch.linalg.norm(new_translation - pose[:3, 3])
+            pose[:3, :3] = new_rotation
+            pose[:3, 3] = new_translation
+            if (
+                delta_rotation <= min_rotation_delta
+                and delta_translation <= min_translation_delta
+            ):
+                break
+
         transformed_source = transform_points(source_points, pose)
         dists = torch.linalg.norm(candidate_targets - transformed_source[:, None, :], dim=-1)
         valid_matches = torch.ones_like(match_scores, dtype=torch.bool)
@@ -533,107 +669,127 @@ def estimate_semantic_icp_pose(
         scores = dists / max(correspondence_distance, 1e-6) - match_scores
         scores = scores.masked_fill(~valid_matches, float("inf"))
         best_idx = scores.argmin(dim=1)
-        best_targets = candidate_targets[row_ids, best_idx]
         best_dists = dists[row_ids, best_idx]
         best_sims = match_scores[row_ids, best_idx]
         row_has_valid = valid_matches.any(dim=1)
-
-        current_distance = correspondence_distance * (1.5 - 0.5 * iteration / max(1, max_iterations - 1))
-        inliers = (
-            row_has_valid
-            & (best_sims >= feature_similarity_threshold)
-            & (best_dists <= current_distance)
+        final_inliers = (
+            (best_sims >= feature_similarity_threshold)
+            & (best_dists <= correspondence_distance)
+            & row_has_valid
             & torch.isfinite(best_dists)
         )
-        if torch.count_nonzero(inliers) < min_correspondences:
-            break
+    else:
+        info["feature_mode"] = "geometric"
+        for iteration in range(max_iterations):
+            transformed_source = transform_points(source_points, pose)
+            dists = torch.cdist(transformed_source, target_points)
+            best_dists, best_idx = dists.min(dim=1)
+            best_targets = target_points[best_idx]
+            best_sims = torch.ones_like(best_dists)
+            row_has_valid = torch.isfinite(best_dists)
 
-        src_corr = source_points[inliers]
-        tgt_corr = best_targets[inliers]
-        weights = best_sims[inliers].clamp_min(1e-3)
-        residuals = best_dists[inliers]
-        trim_threshold = max(
-            correspondence_distance,
-            torch.quantile(residuals, 0.75).item() if len(residuals) > 1 else 0.0,
-        )
-        trimmed = residuals <= trim_threshold
-        if torch.count_nonzero(trimmed) >= min_correspondences:
-            src_corr = src_corr[trimmed]
-            tgt_corr = tgt_corr[trimmed]
-            weights = weights[trimmed]
+            if source_rgb is not None and target_rgb is not None:
+                matched_target_rgb = target_rgb[best_idx]
+                rgb_error = torch.linalg.norm(source_rgb - matched_target_rgb, dim=-1)
+                row_has_valid = row_has_valid & (rgb_error <= rgb_consistency_max_error)
 
-        if optimize_rotation:
-            proposed_rotation, proposed_translation = _weighted_rigid_transform(
-                source_points=src_corr,
-                target_points=tgt_corr,
-                weights=weights,
+            best_targets_in_camera = transform_points(best_targets, torch.linalg.inv(pose))
+            source_depth = source_points[:, 2]
+            target_depth = best_targets_in_camera[:, 2]
+            depth_error = (target_depth - source_depth).abs()
+            row_has_valid = row_has_valid & (
+                (source_depth > min_valid_depth)
+                & (target_depth > min_valid_depth)
+                & (depth_error <= depth_consistency_max_error)
             )
-            proposed_delta_rotation = _rotation_angle_radians(
-                proposed_rotation @ pose[:3, :3].T
+
+            current_distance = correspondence_distance * (
+                1.5 - 0.5 * iteration / max(1, max_iterations - 1)
             )
-            if (
-                max_iter_rot_rad is not None
-                and proposed_delta_rotation.item() > max_iter_rot_rad
-            ):
-                # Rotation jump too large: trust only translation update this iteration.
-                iteration_rotation_limited += 1
+            inliers = row_has_valid & (best_dists <= current_distance) & torch.isfinite(best_dists)
+            if torch.count_nonzero(inliers) < min_correspondences:
+                break
+
+            src_corr = source_points[inliers]
+            tgt_corr = best_targets[inliers]
+            residuals = best_dists[inliers]
+            weights = (
+                1.0 - residuals / max(correspondence_distance, 1e-6)
+            ).clamp_min(1e-3)
+            trim_threshold = max(
+                correspondence_distance,
+                torch.quantile(residuals, 0.75).item() if len(residuals) > 1 else 0.0,
+            )
+            trimmed = residuals <= trim_threshold
+            if torch.count_nonzero(trimmed) >= min_correspondences:
+                src_corr = src_corr[trimmed]
+                tgt_corr = tgt_corr[trimmed]
+                weights = weights[trimmed]
+
+            if optimize_rotation:
+                proposed_rotation, proposed_translation = _weighted_rigid_transform(
+                    source_points=src_corr,
+                    target_points=tgt_corr,
+                    weights=weights,
+                )
+                proposed_delta_rotation = _rotation_angle_radians(
+                    proposed_rotation @ pose[:3, :3].T
+                )
+                if (
+                    max_iter_rot_rad is not None
+                    and proposed_delta_rotation.item() > max_iter_rot_rad
+                ):
+                    iteration_rotation_limited += 1
+                    new_rotation = pose[:3, :3]
+                    rotated_src = src_corr @ new_rotation.T
+                    offsets = tgt_corr - rotated_src
+                    new_translation = _weighted_mean(offsets, weights)
+                    delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
+                else:
+                    new_rotation = proposed_rotation
+                    new_translation = proposed_translation
+                    delta_rotation = proposed_delta_rotation
+            else:
                 new_rotation = pose[:3, :3]
                 rotated_src = src_corr @ new_rotation.T
                 offsets = tgt_corr - rotated_src
                 new_translation = _weighted_mean(offsets, weights)
                 delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
-            else:
-                new_rotation = proposed_rotation
-                new_translation = proposed_translation
-                delta_rotation = proposed_delta_rotation
-        else:
-            new_rotation = pose[:3, :3]
-            rotated_src = src_corr @ new_rotation.T
-            offsets = tgt_corr - rotated_src
-            new_translation = _weighted_mean(offsets, weights)
-            delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
-        delta_translation = torch.linalg.norm(new_translation - pose[:3, 3])
-        pose[:3, :3] = new_rotation
-        pose[:3, 3] = new_translation
-        if init_pose is not None and max_total_rot_rad is not None:
-            total_rotation = _rotation_angle_radians(pose[:3, :3] @ init_rotation.T)
-            if total_rotation.item() > max_total_rot_rad:
-                rotation_guard_triggered = True
-                pose = pose_before_update
+            delta_translation = torch.linalg.norm(new_translation - pose[:3, 3])
+            pose[:3, :3] = new_rotation
+            pose[:3, 3] = new_translation
+            if (
+                delta_rotation <= min_rotation_delta
+                and delta_translation <= min_translation_delta
+            ):
                 break
-        if (
-            delta_rotation <= min_rotation_delta
-            and delta_translation <= min_translation_delta
-        ):
-            break
 
-    transformed_source = transform_points(source_points, pose)
-    dists = torch.linalg.norm(candidate_targets - transformed_source[:, None, :], dim=-1)
-    valid_matches = torch.ones_like(match_scores, dtype=torch.bool)
-    if source_rgb is not None and target_rgb is not None:
-        valid_matches = valid_matches & (rgb_error <= rgb_consistency_max_error)
-    candidate_targets_in_camera = transform_points(
-        candidate_targets.reshape(-1, 3),
-        torch.linalg.inv(pose),
-    ).reshape_as(candidate_targets)
-    source_depth = source_points[:, None, 2]
-    target_depth = candidate_targets_in_camera[..., 2]
-    depth_error = (target_depth - source_depth).abs()
-    valid_matches = valid_matches & (
-        (source_depth > min_valid_depth)
-        & (target_depth > min_valid_depth)
-        & (depth_error <= depth_consistency_max_error)
-    )
-    valid_matches = valid_matches & (match_scores >= feature_similarity_threshold)
-    scores = dists / max(correspondence_distance, 1e-6) - match_scores
-    scores = scores.masked_fill(~valid_matches, float("inf"))
-    best_idx = scores.argmin(dim=1)
-    best_dists = dists[row_ids, best_idx]
-    best_sims = match_scores[row_ids, best_idx]
-    row_has_valid = valid_matches.any(dim=1)
-    final_inliers = (best_sims >= feature_similarity_threshold) & (
-        best_dists <= correspondence_distance
-    ) & row_has_valid & torch.isfinite(best_dists)
+        transformed_source = transform_points(source_points, pose)
+        dists = torch.cdist(transformed_source, target_points)
+        best_dists, best_idx = dists.min(dim=1)
+        best_targets = target_points[best_idx]
+        best_sims = torch.ones_like(best_dists)
+        row_has_valid = torch.isfinite(best_dists)
+
+        if source_rgb is not None and target_rgb is not None:
+            matched_target_rgb = target_rgb[best_idx]
+            rgb_error = torch.linalg.norm(source_rgb - matched_target_rgb, dim=-1)
+            row_has_valid = row_has_valid & (rgb_error <= rgb_consistency_max_error)
+
+        best_targets_in_camera = transform_points(best_targets, torch.linalg.inv(pose))
+        source_depth = source_points[:, 2]
+        target_depth = best_targets_in_camera[:, 2]
+        depth_error = (target_depth - source_depth).abs()
+        row_has_valid = row_has_valid & (
+            (source_depth > min_valid_depth)
+            & (target_depth > min_valid_depth)
+            & (depth_error <= depth_consistency_max_error)
+        )
+        final_inliers = (
+            (best_dists <= correspondence_distance)
+            & row_has_valid
+            & torch.isfinite(best_dists)
+        )
 
     info["num_correspondences"] = int(torch.count_nonzero(final_inliers).item())
     if torch.any(final_inliers):
@@ -644,10 +800,8 @@ def estimate_semantic_icp_pose(
         info["mean_similarity"] = float(best_sims.max().item())
     info["success"] = bool(info["num_correspondences"] >= min_correspondences)
     info["reason"] = "ok" if info["success"] else "insufficient_correspondences"
-    if rotation_guard_triggered:
-        info["reason"] = "rotation_guard_triggered"
     info["rotation_limited_iterations"] = int(iteration_rotation_limited)
-    info["seed_support"] = int(torch.count_nonzero(seed_inliers).item())
+    info["seed_support"] = int(seed_support)
     info["nearby_init_support"] = int(nearby_init_support)
     info["nearby_init_blend"] = float(nearby_init_blend)
     info["rotation_delta_rad"] = float(
