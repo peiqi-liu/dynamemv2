@@ -103,16 +103,16 @@ class VisualGroundingAlgorithm:
         self.last_pose_estimate_info = None
         # True: feature-guided semantic ICP. False: vanilla geometric ICP.
         self.semantic_icp_use_feature_matching = False
-        self.semantic_icp_feature_similarity_threshold = 0.26
+        self.semantic_icp_feature_similarity_threshold = 0.3
         self.semantic_icp_feature_match_topk = 3
-        self.semantic_icp_depth_consistency_max_error = 0.08
+        self.semantic_icp_depth_consistency_max_error = 0.1
         self.semantic_icp_rgb_consistency_max_error = 0.18
         self.semantic_icp_max_iteration_rotation_change_deg = 5.0
         self.semantic_icp_local_map_radius = 2.0
         self.semantic_icp_local_map_min_points = 256
         self.semantic_icp_local_map_max_points = 8192
         self.semantic_icp_min_correspondences = 20
-        self.semantic_icp_nearby_init_radius_scale = 2.5
+        self.semantic_icp_nearby_init_radius_scale = 1.5
         self.semantic_icp_nearby_init_min_correspondences = 10
         self.semantic_icp_nearby_init_max_blend = 0.45
         self.semantic_icp_correspondence_distance = max(

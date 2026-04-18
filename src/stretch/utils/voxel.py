@@ -619,20 +619,23 @@ def estimate_semantic_icp_pose(
                 proposed_delta_rotation = _rotation_angle_radians(
                     proposed_rotation @ pose[:3, :3].T
                 )
-                if (
-                    max_iter_rot_rad is not None
-                    and proposed_delta_rotation.item() > max_iter_rot_rad
-                ):
-                    iteration_rotation_limited += 1
-                    new_rotation = pose[:3, :3]
-                    rotated_src = src_corr @ new_rotation.T
-                    offsets = tgt_corr - rotated_src
-                    new_translation = _weighted_mean(offsets, weights)
-                    delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
-                else:
-                    new_rotation = proposed_rotation
-                    new_translation = proposed_translation
-                    delta_rotation = proposed_delta_rotation
+                # if (
+                #     max_iter_rot_rad is not None
+                #     and proposed_delta_rotation.item() > max_iter_rot_rad
+                # ):
+                #     iteration_rotation_limited += 1
+                #     new_rotation = pose[:3, :3]
+                #     rotated_src = src_corr @ new_rotation.T
+                #     offsets = tgt_corr - rotated_src
+                #     new_translation = _weighted_mean(offsets, weights)
+                #     delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
+                # else:
+                #     new_rotation = proposed_rotation
+                #     new_translation = proposed_translation
+                #     delta_rotation = proposed_delta_rotation
+                new_rotation = proposed_rotation
+                new_translation = proposed_translation
+                delta_rotation = proposed_delta_rotation
             else:
                 new_rotation = pose[:3, :3]
                 rotated_src = src_corr @ new_rotation.T
@@ -735,20 +738,23 @@ def estimate_semantic_icp_pose(
                 proposed_delta_rotation = _rotation_angle_radians(
                     proposed_rotation @ pose[:3, :3].T
                 )
-                if (
-                    max_iter_rot_rad is not None
-                    and proposed_delta_rotation.item() > max_iter_rot_rad
-                ):
-                    iteration_rotation_limited += 1
-                    new_rotation = pose[:3, :3]
-                    rotated_src = src_corr @ new_rotation.T
-                    offsets = tgt_corr - rotated_src
-                    new_translation = _weighted_mean(offsets, weights)
-                    delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
-                else:
-                    new_rotation = proposed_rotation
-                    new_translation = proposed_translation
-                    delta_rotation = proposed_delta_rotation
+                # if (
+                #     max_iter_rot_rad is not None
+                #     and proposed_delta_rotation.item() > max_iter_rot_rad
+                # ):
+                #     iteration_rotation_limited += 1
+                #     new_rotation = pose[:3, :3]
+                #     rotated_src = src_corr @ new_rotation.T
+                #     offsets = tgt_corr - rotated_src
+                #     new_translation = _weighted_mean(offsets, weights)
+                #     delta_rotation = torch.zeros((), device=pose.device, dtype=pose.dtype)
+                # else:
+                #     new_rotation = proposed_rotation
+                #     new_translation = proposed_translation
+                #     delta_rotation = proposed_delta_rotation
+                new_rotation = proposed_rotation
+                new_translation = proposed_translation
+                delta_rotation = proposed_delta_rotation
             else:
                 new_rotation = pose[:3, :3]
                 rotated_src = src_corr @ new_rotation.T
