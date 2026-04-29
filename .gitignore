@@ -142,3 +142,7 @@ debug*/
 */piper_tts/
 piper_tts/
 *.ts
+# TensorRT engine files
+*.onnx
+*.onnx.data
+*.engine

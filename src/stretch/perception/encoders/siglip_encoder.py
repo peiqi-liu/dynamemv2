@@ -145,9 +145,12 @@ class MaskSiglipEncoder(SiglipEncoder):
         device: Optional[str] = None,
         version: Optional[str] = None,
         feature_matching_threshold: float = 0.12,
+        use_fp16: bool = True,
+        engine_path: Optional[str] = None,
     ) -> None:
         """
-        Extract pixel-wise features from SIGLip model
+        Extract pixel-wise features from SIGLip model.
+        If engine_path is provided, TensorRT inference is used for extract_mask_siglip_features.
         """
         super().__init__(
             normalize=True,
@@ -155,6 +158,46 @@ class MaskSiglipEncoder(SiglipEncoder):
             version=version,
             feature_matching_threshold=feature_matching_threshold,
         )
+        self.use_fp16 = use_fp16
+        if use_fp16:
+            self.model = self.model.half()
+
+        # TensorRT engine (optional)
+        self._trt_context = None
+        self._trt_input_buf = None
+        self._trt_output_buf = None
+        if engine_path is not None:
+            self._load_trt_engine(engine_path)
+
+    def _load_trt_engine(self, engine_path: str) -> None:
+        try:
+            import tensorrt as trt
+        except ImportError:
+            raise ImportError("TensorRT not installed. Run: pip install tensorrt")
+
+        logger.info(f"Loading TRT engine from {engine_path} ...")
+        trt_logger = trt.Logger(trt.Logger.WARNING)
+        runtime = trt.Runtime(trt_logger)
+        with open(engine_path, "rb") as f:
+            engine = runtime.deserialize_cuda_engine(f.read())
+        self._trt_context = engine.create_execution_context()
+        logger.info("TRT engine loaded.")
+
+    def _run_trt(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Run inference using the loaded TRT engine."""
+        if self._trt_input_buf is None:
+            # Allocate I/O buffers on first call
+            out_shape = tuple(self._trt_context.engine.get_tensor_shape("features"))
+            self._trt_input_buf  = torch.empty_like(pixel_values, device=self.device)
+            self._trt_output_buf = torch.empty(out_shape, dtype=torch.float16, device=self.device)
+
+        self._trt_input_buf.copy_(pixel_values)
+        self._trt_context.execute_v2([
+            self._trt_input_buf.data_ptr(),
+            self._trt_output_buf.data_ptr(),
+        ])
+        torch.cuda.synchronize()
+        return self._trt_output_buf.clone()
 
     def forward_one_block_(self, resblocks, x):
         x = F.linear(x, resblocks.in_proj_weight, resblocks.in_proj_bias)
@@ -166,11 +209,20 @@ class MaskSiglipEncoder(SiglipEncoder):
         return v
 
     def extract_mask_siglip_features(self, x, image_shape, verbose=False):
+        # TRT fast path (verbose not supported in TRT mode)
+        if self._trt_context is not None and not verbose:
+            pixel_values = x["pixel_values"].half() if self.use_fp16 else x["pixel_values"]
+            return self._run_trt(pixel_values).cpu()
+
         with torch.no_grad():
-            output = self.model.vision_model(
-                x["pixel_values"], output_hidden_states=True
-            )
-        feat = output.last_hidden_state
+            # Skip the pooling head inside vision_model by calling encoder directly
+            embeddings = self.model.vision_model.embeddings
+            encoder = self.model.vision_model.encoder
+            post_layernorm = self.model.vision_model.post_layernorm
+            pixel_values = x["pixel_values"].half() if self.use_fp16 else x["pixel_values"]
+            hidden = embeddings(pixel_values)
+            hidden = encoder(hidden).last_hidden_state
+            feat = post_layernorm(hidden)
 
         if verbose:
             from matplotlib import pyplot as plt
@@ -178,33 +230,33 @@ class MaskSiglipEncoder(SiglipEncoder):
             probe = self.model.vision_model.head.probe.repeat(batch_size, 1, 1)
 
             attn = self.model.vision_model.head.attention(probe, feat, feat, attn_mask=None)[1]
-            attn =attn.squeeze().reshape(27, 27).cpu()
-
-            # mean = attn.mean()
-            # std = attn.std()
-            # threshold = 2.5
-            # mask = (attn - mean).abs() > threshold * std
-
-            # # Extract anomalies
-            #attn[mask] = mean + std * threshold
+            patch_size = self.model.vision_model.config.patch_size
+            image_size = self.model.vision_model.config.image_size
+            grid = image_size // patch_size
+            attn = attn.squeeze().reshape(grid, grid).cpu()
 
             plt.imshow(attn.detach().cpu())
             plt.savefig("attn.png")
             plt.close()
-        feat = self.forward_one_block_(self.model.vision_model.head.attention, feat)
-        residual = feat
-        feat = self.model.vision_model.head.layernorm(feat)
-        feat = residual + self.model.vision_model.head.mlp(feat)
-        feat = feat.detach().cpu()
+
         with torch.no_grad():
-            N, L, H, W = self.model.vision_model.embeddings.patch_embedding(
-                x["pixel_values"]
-            ).shape
-        feat = feat.reshape(N, H, W, L).permute(0, 3, 1, 2)
-        feat = F.normalize(feat, dim=1)
-        feat = F.interpolate(feat, image_shape, mode="bilinear", align_corners=True)
-        feat = F.normalize(feat, dim=1)
-        return feat.permute(0, 2, 3, 1)
+            feat = self.forward_one_block_(self.model.vision_model.head.attention, feat)
+            residual = feat
+            feat = self.model.vision_model.head.layernorm(feat)
+            feat = residual + self.model.vision_model.head.mlp(feat)
+
+            # Compute patch grid size from model config (avoids re-running patch_embedding)
+            patch_size = self.model.vision_model.config.patch_size
+            image_size = self.model.vision_model.config.image_size
+            H = W = image_size // patch_size
+            N = feat.shape[0]
+            L = feat.shape[-1]
+
+            feat = feat.reshape(N, H, W, L).permute(0, 3, 1, 2)
+            feat = F.normalize(feat, dim=1)
+            feat = F.interpolate(feat, image_shape, mode="bilinear", align_corners=True)
+            feat = F.normalize(feat, dim=1)
+        return feat.permute(0, 2, 3, 1).cpu()
 
     def run_mask_siglip(self, image, image_shape):
         """
